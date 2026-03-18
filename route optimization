@@ -1,0 +1,519 @@
+import os
+import numpy as np
+import pandas as pd
+import geopandas as gpd
+from shapely.geometry import LineString, Point
+from shapely.ops import transform
+from fpdf import FPDF
+from openrouteservice import client
+import warnings
+import pyproj
+from functools import partial
+from math import sqrt, degrees, acos
+import simplekml
+import requests
+from tqdm import tqdm
+import math
+import time
+
+warnings.filterwarnings("ignore")
+
+# --- 1. CONFIGURATION ---
+ORS_KEY = 'eyJvcmciOiI1YjNjZTM1OTc4NTExMTAwMDFjZjYyNDgiLCJpZCI6Ijg2YWFlODViYjA5YTQyZjRhY2U0ZmRlZDRiMWQzYTIwIiwiaCI6Im11cm11cjY0In0='
+ors_client = client.Client(key=ORS_KEY)
+
+# Folder Paths
+OUTPUT_FOLDER = r"C:\Users\VenkatesanMurugesan\OneDrive - Blue Power Partners\Desktop\Route_opt_project\09-03-2026\09032026.py file\Chamuska333"
+if not os.path.exists(OUTPUT_FOLDER): os.makedirs(OUTPUT_FOLDER)
+SHP_FOLDER = os.path.join(OUTPUT_FOLDER, "GIS_Layers")
+if not os.path.exists(SHP_FOLDER): os.makedirs(SHP_FOLDER)
+
+# INPUTS
+ROAD_SHP = r"C:\Users\VenkatesanMurugesan\OneDrive - Blue Power Partners\Desktop\Route_opt_project\BRIDGES.shp"
+RAIL_SHP = r"C:\Users\VenkatesanMurugesan\OneDrive - Blue Power Partners\Desktop\Route_opt_project\RAILWAYS.shp"
+
+# Coordinates (FIXED: [Longitude, Latitude] for OpenRouteService)
+START_COORD = [-8.86456371389173, 38.51438073878938]
+END_COORD = [-8.239139882002405, 39.18202527088303]
+MANUAL_FIXES = []
+
+# Global Cache to speed up OSM requests
+OSM_HEIGHT_CACHE = {}
+
+# Routing Configs
+RETRY_LIMIT = 3
+
+
+# --- 2. OSM API LOGIC ---
+def fetch_osm_height(lat, lon):
+    """Fetches maxheight from OSM within 25 meters of the point."""
+    cache_key = f"{round(lat, 4)}_{round(lon, 4)}"
+    if cache_key in OSM_HEIGHT_CACHE:
+        return OSM_HEIGHT_CACHE[cache_key]
+
+    try:
+        q = f"""[out:json];(way(around:25,{lat},{lon})["maxheight"];);out tags;"""
+        r = requests.post("https://overpass-api.de/api/interpreter", data=q, timeout=5).json()
+
+        for el in r.get("elements", []):
+            tags = el.get("tags", {})
+            if "maxheight" in tags:
+                height_val = tags["maxheight"] + "m" if "m" not in tags["maxheight"] else tags["maxheight"]
+                OSM_HEIGHT_CACHE[cache_key] = height_val
+                return height_val
+
+        OSM_HEIGHT_CACHE[cache_key] = "Unknown"
+        return "Unknown"
+    except Exception as e:
+        return "Unknown"
+
+
+# --- 3. REPORTING CLASS ---
+class PDFReport(FPDF):
+    def header(self):
+        self.set_font('Arial', 'B', 16)
+        self.cell(0, 10, 'Wind Turbine Route Comparison Report', 0, 1, 'C')
+        self.ln(5)
+
+    def chapter_title(self, title):
+        self.set_font('Arial', 'B', 12)
+        self.set_fill_color(200, 220, 255)
+        self.cell(0, 8, title, 0, 1, 'L', 1)
+        self.ln(2)
+
+    def chapter_body(self, body):
+        self.set_font('Arial', '', 10)
+        self.multi_cell(0, 6, body)
+        self.ln(2)
+
+
+# --- 4. GEOMETRY HELPERS ---
+def get_google_link(lat, lon):
+    return f"https://www.google.com/maps?q={lat},{lon}"
+
+
+def deduplicate_points(points_list, distance_threshold=0.0006):
+    if not points_list: return []
+    unique_points = []
+    temp_list = list(points_list)
+    while temp_list:
+        curr = temp_list.pop(0)
+        neighbors = [p for p in temp_list if
+                     sqrt((p['Lat'] - curr['Lat']) ** 2 + (p['Lon'] - curr['Lon']) ** 2) < distance_threshold]
+        unique_points.append(curr)
+        for n in neighbors:
+            if n in temp_list: temp_list.remove(n)
+    return unique_points
+
+
+def calculate_angle(line1, line2, intersection_point):
+    try:
+        seg = line1.intersection(intersection_point.buffer(0.0005))
+        if seg.is_empty: return 90
+        coords = list(seg.geoms[0].coords) if seg.geom_type == 'MultiLineString' else list(seg.coords)
+        if len(coords) < 2: return 90
+        v1 = np.array(coords[-1]) - np.array(coords[0])
+
+        if line2.geom_type == 'LineString':
+            coords2 = list(line2.coords)
+            v2 = np.array(coords2[-1]) - np.array(coords2[0])
+        else:
+            return 90
+
+        dot = np.clip(np.dot(v1 / np.linalg.norm(v1), v2 / np.linalg.norm(v2)), -1.0, 1.0)
+        angle = degrees(acos(dot))
+        return 180 - angle if angle > 90 else angle
+    except:
+        return 90
+
+
+# --- 5. DATA LOADER ---
+def load_infrastructure():
+    print("📂 Loading Infrastructure base shapes...")
+    combined = []
+
+    if os.path.exists(ROAD_SHP):
+        try:
+            r = gpd.read_file(ROAD_SHP).to_crs("EPSG:4326")
+            r['source_type'] = 'Road'
+            combined.append(r)
+        except Exception as e:
+            print(f"⚠️ Error loading ROAD_SHP: {e}")
+
+    if os.path.exists(RAIL_SHP):
+        try:
+            l = gpd.read_file(RAIL_SHP).to_crs("EPSG:4326")
+            l['source_type'] = 'Rail'
+            if 'layer' not in l.columns: l['layer'] = 1
+            if 'bridge' not in l.columns: l['bridge'] = 'F'
+            if 'tunnel' not in l.columns: l['tunnel'] = 'F'
+            combined.append(l)
+        except Exception as e:
+            print(f"⚠️ Error loading RAIL_SHP: {e}")
+
+    if not combined: return gpd.GeoDataFrame()
+    return pd.concat(combined, ignore_index=True)
+
+
+# --- 6. ANALYSIS ENGINE ---
+def analyze_route(route_obj, infra_gdf):
+    name = route_obj['name']
+    raw_coords = route_obj['data']['features'][0]['geometry']['coordinates']
+    line_geo = LineString([[c[0], c[1]] for c in raw_coords])
+
+    to_meters = partial(pyproj.transform, pyproj.Proj(init='epsg:4326'), pyproj.Proj(init='epsg:3857'))
+    line_m = transform(to_meters, line_geo)
+    total_km = round(line_m.length / 1000, 2)
+
+    coords_m = list(line_m.coords)
+    long_segments = 0
+
+    for i in range(1, len(coords_m)):
+        dist = Point(coords_m[i - 1]).distance(Point(coords_m[i]))
+        if dist > 200: long_segments += dist
+
+    major_road_pct = int((long_segments / line_m.length) * 100)
+
+    # --- MULTI-SCALE ROUNDABOUT & TURN DETECTION LOGIC ---
+    turns = []
+    WINDOWS_M = [15.0, 30.0, 60.0]
+
+    for i in range(1, len(coords_m) - 1):
+        for window in WINDOWS_M:
+            idx_prev = i
+            dist_behind = 0
+            while idx_prev > 0 and dist_behind < window:
+                dist_behind += Point(coords_m[idx_prev]).distance(Point(coords_m[idx_prev - 1]))
+                idx_prev -= 1
+
+            idx_next = i
+            dist_ahead = 0
+            while idx_next < len(coords_m) - 1 and dist_ahead < window:
+                dist_ahead += Point(coords_m[idx_next]).distance(Point(coords_m[idx_next + 1]))
+                idx_next += 1
+
+            if dist_behind < window * 0.5 or dist_ahead < window * 0.5:
+                continue
+
+            p1 = np.array(coords_m[idx_prev])
+            p2 = np.array(coords_m[i])
+            p3 = np.array(coords_m[idx_next])
+
+            v1 = p2 - p1
+            v2 = p3 - p2
+
+            norm_v1 = np.linalg.norm(v1)
+            norm_v2 = np.linalg.norm(v2)
+
+            if norm_v1 == 0 or norm_v2 == 0:
+                continue
+
+            dot_product = np.clip(np.dot(v1, v2) / (norm_v1 * norm_v2), -1.0, 1.0)
+            deflection_angle = degrees(acos(dot_product))
+            interior_angle = 180 - deflection_angle
+
+            if interior_angle < 135:
+                lat, lon = raw_coords[i][1], raw_coords[i][0]
+                turns.append({
+                    "Lat": lat, "Lon": lon, "Type": "Turn / Roundabout", "Val": int(interior_angle),
+                    "Max_Height": "N/A", "Google_Maps": get_google_link(lat, lon)
+                })
+                break
+
+    turns = deduplicate_points(turns)
+
+    # --- INFRASTRUCTURE LOGIC ---
+    raw_hits = {"Overpasses": [], "Underpasses": [], "Bridges": [], "Tunnels": [], "Rail_Crossings": [], "Tolls": []}
+    route_buffer = line_geo.buffer(0.0003)
+
+    if not infra_gdf.empty:
+        relevant_infra = infra_gdf[infra_gdf.geometry.intersects(route_buffer)]
+
+        for _, row in tqdm(relevant_infra.iterrows(), total=len(relevant_infra), desc=f"   📍 Fetching Heights ({name})",
+                           leave=False, colour='blue'):
+            infra_geom = row.geometry
+            source = row.get('source_type', 'Road')
+
+            layer = int(row.get('layer', 0))
+            is_br = str(row.get('bridge', 'F')).upper() in ['T', 'YES', '1']
+            is_tn = str(row.get('tunnel', 'F')).upper() in ['T', 'YES', '1']
+
+            intersect = infra_geom.intersection(route_buffer)
+            if intersect.is_empty: continue
+            pt = intersect.centroid
+            angle = calculate_angle(line_geo, infra_geom, pt)
+
+            m_height = fetch_osm_height(pt.y, pt.x)
+
+            # --- NaN Error Fix Added Here ---
+            safe_angle = int(angle) if (pd.notnull(angle) and not np.isinf(angle)) else 90
+
+            poi = {
+                "Route": name, "Lat": pt.y, "Lon": pt.x,
+                "Angle": safe_angle, "Max_Height": m_height,
+                "Google_Maps": get_google_link(pt.y, pt.x)
+            }
+
+            if source == 'Rail':
+                poi["Type"] = "Rail Underpass"
+                raw_hits["Rail_Crossings"].append(poi)
+            else:
+                if angle < 22:
+                    if is_tn:
+                        poi["Type"] = "Tunnel";
+                        raw_hits["Tunnels"].append(poi)
+                    elif is_br:
+                        poi["Type"] = "Bridge";
+                        raw_hits["Bridges"].append(poi)
+                else:
+                    if layer > 0 or is_br:
+                        poi["Type"] = "Underpass";
+                        raw_hits["Underpasses"].append(poi)
+                    elif layer < 0:
+                        poi["Type"] = "Overpass";
+                        raw_hits["Overpasses"].append(poi)
+
+    for fix in MANUAL_FIXES:
+        lat, lon, f_type, note, m_height = fix[0], fix[1], fix[2], fix[3], fix[4]
+        poi_fix = {
+            "Route": name, "Lat": lat, "Lon": lon, "Type": f_type,
+            "Max_Height": m_height, "Google_Maps": get_google_link(lat, lon), "Note": note
+        }
+        if "Rail" in f_type:
+            raw_hits["Rail_Crossings"].append(poi_fix)
+        elif "Toll" in f_type:
+            raw_hits["Tolls"].append(poi_fix)
+        elif "Underpass" in f_type:
+            raw_hits["Underpasses"].append(poi_fix)
+
+    infra_data = {cat: deduplicate_points(raw_hits[cat]) for cat in raw_hits}
+    counts = {cat: len(infra_data[cat]) for cat in raw_hits}
+    counts["Turns"] = len(turns)
+
+    penalty_score = (counts['Underpasses'] * 60) + \
+                    (counts['Rail_Crossings'] * 50) + \
+                    (counts['Tunnels'] * 80) + \
+                    (counts['Tolls'] * 10) + \
+                    (counts['Turns'] * 10) + \
+                    (counts['Bridges'] * 5) + \
+                    (counts['Overpasses'] * 2)
+
+    major_road_bonus = (major_road_pct * 2)
+    raw_risk_score = max(0, penalty_score - major_road_bonus)
+    max_expected_risk = (total_km * 6) if total_km > 0 else 1
+    risk_score_pct = min(100.0, round((raw_risk_score / max_expected_risk) * 100, 1))
+
+    return {
+        "Name": name, "Total_KM": total_km, "Major_Road_Pct": major_road_pct,
+        "Risk_Score": risk_score_pct, "Counts": counts, "Infra_Data": infra_data,
+        "Turns": turns, "Geom": line_geo, "Raw": raw_coords, "Color": route_obj['color']
+    }
+
+
+# --- 7. EXPORT FUNCTIONS ---
+def generate_outputs(results):
+    route_geoms = [{'Name': r['Name'], 'Total_KM': r['Total_KM'], 'geometry': r['Geom']} for r in results]
+    gpd.GeoDataFrame(route_geoms, crs="EPSG:4326").to_file(os.path.join(SHP_FOLDER, "Routes_Lines.shp"))
+
+    for cat in ["Overpasses", "Underpasses", "Bridges", "Tunnels", "Rail_Crossings", "Tolls", "Turns"]:
+        combined = []
+        for r in results:
+            source = r['Turns'] if cat == "Turns" else r['Infra_Data'].get(cat, [])
+            for p in source:
+                p_copy = p.copy()
+                p_copy['geometry'] = Point(p_copy['Lon'], p_copy['Lat'])
+                combined.append(p_copy)
+        if combined:
+            gpd.GeoDataFrame(combined, crs="EPSG:4326").to_file(os.path.join(SHP_FOLDER, f"{cat}.shp"))
+
+    with pd.ExcelWriter(os.path.join(OUTPUT_FOLDER, "Route_Optimization_Table.xlsx")) as writer:
+        summary_data = []
+        detailed_data = []
+
+        for r in results:
+            summary_data.append({
+                "Name": r['Name'], "Total KM": r['Total_KM'], "Major %": r['Major_Road_Pct'],
+                "Overpasses": r['Counts']['Overpasses'],
+                "Underpasses": r['Counts']['Underpasses'], "Bridges": r['Counts']['Bridges'],
+                "Tunnels": r['Counts']['Tunnels'], "Turns": r['Counts']['Turns']
+            })
+
+            for cat in ["Rail_Crossings", "Underpasses", "Tunnels", "Bridges", "Overpasses", "Tolls"]:
+                for p in r['Infra_Data'].get(cat, []):
+                    detailed_data.append({
+                        "Route": r['Name'], "Category": cat, "Type": p.get('Type', cat),
+                        "OSM_Height": p.get('Max_Height', 'Unknown'),
+                        "Lat": p['Lat'], "Lon": p['Lon'], "Google_Link": p['Google_Maps']
+                    })
+
+        pd.DataFrame(summary_data).to_excel(writer, sheet_name="Comparison", index=False)
+        if detailed_data:
+            pd.DataFrame(detailed_data).to_excel(writer, sheet_name="Constraint_Details", index=False)
+
+    pdf = PDFReport()
+    pdf.add_page()
+    pdf.chapter_title("1. Route Comparison")
+
+    widths = [45, 17, 17, 17, 17, 17, 17, 17]
+    cols = ["Name", "Kilo Meter", "Major%", "Overpass", "Underpass", "Bridge", "Tunnel", "Turn"]
+
+    pdf.set_font('Arial', 'B', 8)
+    for i, c in enumerate(cols): pdf.cell(widths[i], 7, c, 1)
+    pdf.ln()
+    pdf.set_font('Arial', '', 8)
+    for r in summary_data:
+        vals = [str(r["Name"][:25]), str(r["Total KM"]), str(r["Major %"]),
+                str(r["Overpasses"]), str(r["Underpasses"]), str(r["Bridges"]), str(r["Tunnels"]),
+                str(r["Turns"])]
+        for i, v in enumerate(vals): pdf.cell(widths[i], 7, v, 1)
+        pdf.ln()
+
+    pdf.output(os.path.join(OUTPUT_FOLDER, "Route_Optimization_Report.pdf"))
+
+    kml = simplekml.Kml()
+    for r in results:
+        ls = kml.newlinestring(name=r['Name'], coords=[(c[0], c[1]) for c in r['Raw']])
+        ls.style.linestyle.width = 4
+        ls.style.linestyle.color = simplekml.Color.hex(r['Color'].replace('#', ''))
+
+        for cat in ["Rail_Crossings", "Underpasses", "Tolls", "Turns"]:
+            source = r['Turns'] if cat == "Turns" else r['Infra_Data'].get(cat, [])
+            for p in source:
+                h_text = f" (H: {p.get('Max_Height', 'Unknown')})" if cat in ["Underpasses", "Rail_Crossings",
+                                                                              "Tunnels"] else ""
+                pnt = kml.newpoint(name=f"{cat}{h_text}", coords=[(p['Lon'], p['Lat'])])
+
+                if cat == "Rail_Crossings":
+                    pnt.style.iconstyle.color = simplekml.Color.purple
+                elif cat == "Tolls":
+                    pnt.style.iconstyle.color = simplekml.Color.cyan
+                elif cat == "Underpasses":
+                    pnt.style.iconstyle.color = simplekml.Color.red
+                elif cat == "Turns":
+                    pnt.style.iconstyle.color = simplekml.Color.yellow
+
+    kml.save(os.path.join(OUTPUT_FOLDER, "Route_Map.kmz"))
+
+
+# =================== 8. NEW SAFE ORS REQUEST ROUTING =====================
+
+def safe_request(coords, preference='recommended', options=None):
+    for attempt in range(RETRY_LIMIT):
+        try:
+            kwargs = {
+                "coordinates": coords,
+                "profile": "driving-hgv",
+                "preference": preference,
+                "format": "geojson",
+                "alternative_routes": {
+                    "target_count": 2,
+                    "weight_factor": 1.4,
+                    "share_factor": 0.4
+                }
+            }
+            # Only append options if they exist (to bypass 150km dynamic penalties)
+            if options:
+                kwargs["options"] = options
+
+            return ors_client.directions(**kwargs)
+
+        except Exception as e:
+            wait = 2 ** attempt
+            print(f"      ⚠️ Attempt {attempt + 1} failed: {e}. Retrying in {wait}s...")
+            time.sleep(wait)
+    return None
+
+
+def fetch_corridor(start, end, name, color, avoid_features=None):
+    print(f"🌐 Routing corridors safely (Focusing on Highways & Major Roads)...")
+
+    options = {}
+    if avoid_features:
+        options["avoid_features"] = avoid_features
+
+    features = []
+    # 'shortest' நீக்கப்பட்டது. 'recommended' மற்றும் 'fastest' மட்டும் Highways-ஐத் தேர்ந்தெடுக்கும்
+    preferences = ['recommended', 'fastest']
+
+    for pref in preferences:
+        print(f"   -> Fetching '{pref}' highway-biased route...")
+
+        pass_options = options if options else None
+        res = safe_request([start, end], preference=pref, options=pass_options)
+
+        if res and "features" in res and len(res["features"]) > 0:
+            for feature in res["features"]:
+                features.append(feature)
+
+        # A tiny pause to be polite to the free API rate limits
+        time.sleep(1.5)
+
+    if not features:
+        print("❌ All route requests failed. The API could not find a path.")
+        return None
+
+    print(f"   🔗 Successfully found {len(features)} route profiles to analyze!")
+    return {"type": "FeatureCollection", "features": features}
+
+
+# =================== MAIN ================================
+
+def main():
+    print("🚀 Starting Heavy Transport Corridor Analysis with Live OSM Height Fetching...")
+    infra_gdf = load_infrastructure()
+    results = []
+
+    # Fetching the route using our new multi-preference wrapper
+    res_alpha = fetch_corridor(START_COORD, END_COORD, "Route", "#0000FF")
+
+    if res_alpha and 'features' in res_alpha:
+        features = res_alpha['features']
+        print(f"🔍 Found {len(features)} possible routes. Starting Deep Analysis...")
+
+        for idx, feature in enumerate(tqdm(features, desc="Overall Progress", colour='green')):
+            route_data = {"type": "FeatureCollection", "features": [feature]}
+            results.append(analyze_route(
+                {"name": f"Route_Opt_{idx + 1}", "color": "#0000FF" if idx == 0 else "#4169E1",
+                 "data": route_data}, infra_gdf))
+
+    if not results:
+        print("❌ No valid corridors generated.")
+        return
+
+    print("🧹 Removing duplicate routes (Spatial Checking) and ranking...")
+    unique_results = []
+
+    for r in results:
+        is_duplicate = False
+        current_geom = r['Geom']
+
+        for unique_r in unique_results:
+            existing_geom = unique_r['Geom']
+            existing_buffer = existing_geom.buffer(0.0005)
+            intersect_len = current_geom.intersection(existing_buffer).length
+            similarity_ratio = intersect_len / current_geom.length
+
+            if similarity_ratio > 0.90:
+                print(
+                    f"   ✂️ Removing {r['Name']} (Duplicates {unique_r['Name']} with {int(similarity_ratio * 100)}% overlap)")
+                is_duplicate = True
+                break
+
+        if not is_duplicate:
+            unique_results.append(r)
+
+    unique_results = unique_results[:3]
+
+    results = sorted(unique_results, key=lambda x: (x['Major_Road_Pct'], -x['Risk_Score']), reverse=True)
+
+    for i, r in enumerate(results):
+        r['Name'] = f"Route_{i + 1}"
+
+    print("📊 Generating Excel, PDF, GIS and KMZ Outputs...")
+    generate_outputs(results)
+    print(f"✅ DONE! Generated and analyzed {len(results)} distinct corridors.")
+    print(f"📁 Saved outputs to: {OUTPUT_FOLDER}")
+
+
+if __name__ == "__main__":
+    main()
